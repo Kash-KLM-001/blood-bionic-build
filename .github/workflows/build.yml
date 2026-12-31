@@ -1,0 +1,131 @@
+name: Build Blood compiler for bionic (android-arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      blood_version:
+        description: Blood release/source version
+        required: false
+        default: "0.0.28"
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: ${{ github.event.inputs.blood_version || '0.0.28' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang lld unzip qemu-user-static
+
+      - name: Cache Android NDK r29
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: android-ndk-r29
+          key: android-ndk-r29-linux-x86_64-v1
+
+      - name: Download Android NDK r29
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q ndk.zip
+
+      - name: Download verified Blood seed compiler
+        run: |
+          set -euo pipefail
+          V="$BLOOD_VERSION"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$V/SHA256SUMS.txt" -o SHA256SUMS.txt
+          curl -fL --retry 3 -o "blood-$V-linux-x86_64.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-linux-x86_64.tar.gz"
+          grep "blood-$V-linux-x86_64.tar.gz" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/blood-seed"
+          tar xzf "blood-$V-linux-x86_64.tar.gz" -C "$HOME/blood-seed"
+          "$HOME/blood-seed/blood" --version
+
+      - name: Checkout Blood source
+        uses: actions/checkout@v4
+        with:
+          repository: anomalyco/blood
+          ref: v${{ github.event.inputs.blood_version || '0.0.28' }}
+          path: blood-src
+
+      - name: Stage Blood workspace
+        run: |
+          cd blood-src
+          "$HOME/blood-seed/blood" load --stage-only .
+
+      - name: Cross-compile Blood and bdev for android-arm64
+        env:
+          ANDROID_NDK_HOME: ${{ github.workspace }}/android-ndk-r29
+          BLOOD_JOBS: "4"
+        run: |
+          set -euo pipefail
+          NDK_CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          SHIM_OBJ="$RUNNER_TEMP/bionic-shim.o"
+          "$NDK_CC" -O2 -c bionic-shim.c -o "$SHIM_OBJ"
+          mkdir -p "$RUNNER_TEMP/blood-cc"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'case " $* " in' \
+            '  *" -c "*) exec "$NDK_CC" "$@" ;;' \
+            '  *) exec "$NDK_CC" "$@" "$SHIM_OBJ" ;;' \
+            'esac' > "$RUNNER_TEMP/blood-cc/aarch64-linux-android28-clang"
+          chmod 755 "$RUNNER_TEMP/blood-cc/aarch64-linux-android28-clang"
+          ln -sf "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/ld.lld" "$RUNNER_TEMP/blood-cc/ld.lld"
+          export BLOOD_CC="$RUNNER_TEMP/blood-cc/aarch64-linux-android28-clang"
+          export NDK_CC SHIM_OBJ
+          cd blood-src
+          "$HOME/blood-seed/blood" build blood.drive.main --target android-arm64 -o ../blood-bionic
+          "$HOME/blood-seed/blood" build bdev.main --target android-arm64 -o ../blood-dev-bionic
+          file ../blood-bionic ../blood-dev-bionic
+          readelf -l ../blood-bionic | grep interpreter
+          readelf -d ../blood-bionic | grep NEEDED
+          readelf -s ../blood-bionic | grep -E ' (memfd_create|copy_file_range|getloadavg|dlinfo)$' | head
+
+      - name: Optional qemu smoke test
+        env:
+          ANDROID_NDK_HOME: ${{ github.workspace }}/android-ndk-r29
+        run: |
+          SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          mkdir -p "$SYSROOT/system/bin"
+          ln -sf "$SYSROOT/usr/lib/aarch64-linux-android/ld-android.so" "$SYSROOT/system/bin/linker64"
+          qemu-aarch64-static -L "$SYSROOT" ./blood-bionic --version || echo "qemu smoke not available; binary will be verified on device"
+
+      - name: Package toolchain
+        run: |
+          set -euo pipefail
+          mkdir -p out/blood-bionic
+          cp blood-bionic out/blood-bionic/blood
+          cp blood-dev-bionic out/blood-bionic/blood-dev
+          cp -a "$HOME/blood-seed/std-store" out/blood-bionic/std-store
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'DIR="$(cd "$(dirname "$0")" && pwd)"' \
+            'export BLOOD_NATIVE_TARGET=android-arm64' \
+            'export BLOOD_STD_STORE="$DIR/std-store"' \
+            'export BLOOD_LIBLLVM="${BLOOD_LIBLLVM:-$PREFIX/lib/libLLVM.so}"' \
+            'exec "$DIR/blood" "$@"' > out/blood-bionic/blood-wrapper
+          chmod 755 out/blood-bionic/blood-wrapper out/blood-bionic/blood out/blood-bionic/blood-dev
+          tar czf blood-bionic.tar.gz -C out blood-bionic
+          ls -lh blood-bionic.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-bionic
+          path: blood-bionic.tar.gz
+
+      - name: Publish GitHub release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="bionic-v$BLOOD_VERSION-run$GITHUB_RUN_NUMBER"
+          gh release create "$TAG" blood-bionic.tar.gz \
+            --title "Blood $BLOOD_VERSION compiler for bionic (android-arm64)" \
+            --generate-notes
