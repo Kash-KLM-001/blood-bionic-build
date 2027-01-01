@@ -86,16 +86,17 @@ jobs:
           file ../blood-bionic ../blood-dev-bionic
           readelf -l ../blood-bionic | grep interpreter
           readelf -d ../blood-bionic | grep NEEDED
-          readelf -s ../blood-bionic | grep -E ' (memfd_create|copy_file_range|getloadavg|dlinfo)$' | head
+          readelf -s ../blood-bionic | grep -E ' (memfd_create|copy_file_range|getloadavg|dlinfo)$' | head || true
 
       - name: Optional qemu smoke test
+        continue-on-error: true
         env:
           ANDROID_NDK_HOME: ${{ github.workspace }}/android-ndk-r29
         run: |
           SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           mkdir -p "$SYSROOT/system/bin"
           ln -sf "$SYSROOT/usr/lib/aarch64-linux-android/ld-android.so" "$SYSROOT/system/bin/linker64"
-          qemu-aarch64-static -L "$SYSROOT" ./blood-bionic --version || echo "qemu smoke not available; binary will be verified on device"
+          qemu-aarch64-static -L "$SYSROOT" ./blood-bionic --version
 
       - name: Package toolchain
         run: |
